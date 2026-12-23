@@ -2705,10 +2705,17 @@ CREATE TABLE IF NOT EXISTS public.activity_event_links (
   arrival_buffer_minutes_override integer,
   travel_minutes_override integer,
   location_override text,
+  -- Phase 4B (see drizzle/0029_activity_travel.sql): NULL = depart from Home.
+  departure_location_override text,
+  -- Phase 4B (see drizzle/0030_activity_destination_override.sql): NULL = no
+  -- parent-confirmed destination pin; falls back to location_override text.
+  destination_override_coords jsonb,
   auto_matched boolean DEFAULT true NOT NULL,
   -- Phase 3 (see drizzle/0028_activity_matching.sql): NULL = predates matching.
   match_status varchar(20),
   match_meta jsonb,
+  -- Phase 4B: NULL = no calculated route yet.
+  travel_meta jsonb,
   created_at timestamp DEFAULT now() NOT NULL,
   updated_at timestamp DEFAULT now() NOT NULL,
   CONSTRAINT activity_event_links_match_status_check
@@ -2717,6 +2724,37 @@ CREATE TABLE IF NOT EXISTS public.activity_event_links (
 CREATE UNIQUE INDEX IF NOT EXISTS activity_event_links_event_id_idx ON public.activity_event_links (event_id);
 CREATE INDEX IF NOT EXISTS activity_event_links_profile_idx ON public.activity_event_links (activity_profile_id);
 CREATE INDEX IF NOT EXISTS activity_event_links_match_status_idx ON public.activity_event_links (match_status);
+
+-- Phase 4B (see drizzle/0031_activity_venues.sql): shared venue directory.
+-- normalized_name is deliberately NOT unique — two towns can each have their
+-- own "Community Arena"; lookup disambiguates by proximity to Home, not name.
+CREATE TABLE IF NOT EXISTS public.activity_venues (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+  normalized_name varchar(255) NOT NULL,
+  display_name varchar(255) NOT NULL,
+  aliases jsonb DEFAULT '[]'::jsonb NOT NULL,
+  formatted_address text,
+  latitude decimal(9, 6) NOT NULL,
+  longitude decimal(10, 6) NOT NULL,
+  source varchar(20) NOT NULL,
+  verified boolean DEFAULT false NOT NULL,
+  created_at timestamp DEFAULT now() NOT NULL,
+  updated_at timestamp DEFAULT now() NOT NULL,
+  CONSTRAINT activity_venues_source_check
+    CHECK (source IN ('nominatim', 'google_places', 'parent_confirmed'))
+);
+CREATE INDEX IF NOT EXISTS activity_venues_normalized_name_idx ON public.activity_venues (normalized_name);
+
+-- Phase 4B (see drizzle/0032_activity_location_aliases.sql): household-wide
+-- raw-location-text aliases, written only after explicit parent confirmation.
+CREATE TABLE IF NOT EXISTS public.activity_location_aliases (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+  normalized_location varchar(500) NOT NULL,
+  venue_id uuid NOT NULL REFERENCES public.activity_venues(id) ON DELETE CASCADE,
+  created_at timestamp DEFAULT now() NOT NULL,
+  updated_at timestamp DEFAULT now() NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS activity_location_aliases_normalized_location_unique ON public.activity_location_aliases (normalized_location);
 
 CREATE TABLE IF NOT EXISTS public.activity_gear_completions (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,

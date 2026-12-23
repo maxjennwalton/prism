@@ -1949,6 +1949,133 @@ export interface ActivityMatchMeta {
   categoryCandidates: string[];
 }
 
+/**
+ * Shape of activity_event_links.travel_meta (Phase 4B). Only ever read back
+ * for display and for staleness/invalidation checks — never queried on, so
+ * it stays jsonb rather than normalized columns, mirroring match_meta's own
+ * "status + detail blob" shape.
+ *
+ * `departureInputHash`/`destinationInputHash` are opaque fingerprints of the
+ * resolved coordinates/address text a result was calculated FROM — not the
+ * addresses themselves — so a later change to Home, a departure override,
+ * or the resolved destination can be detected (hashes no longer match) and
+ * the stored result treated as stale, WITHOUT needing a separate "is this
+ * stale" boolean to keep in sync by hand.
+ */
+export interface ActivityTravelMeta {
+  status: 'ok' | 'unavailable';
+  /** Rounded whole minutes. Present only when status is 'ok'. */
+  minutes: number | null;
+  provider: string;
+  calculatedAt: string;
+  distanceMeters: number | null;
+  durationSeconds: number | null;
+  departureInputHash: string;
+  destinationInputHash: string;
+  /** Present only when status is 'unavailable' — e.g. "geocode_failed", "ambiguous_destination", "provider_timeout". */
+  failureReason: string | null;
+}
+
+/**
+ * A parent-confirmed destination for one activity_event_links row —
+ * exact coordinates the parent explicitly picked from geocode candidates
+ * (see /api/activity-matching/links/[id]/destination), not free text to
+ * be re-geocoded. Pairs with `locationOverride` (set to the same address
+ * text at save time, for display) but is the authoritative source for
+ * routing: once set, computeActivityTravel uses these coordinates
+ * directly and never re-geocodes the text, so the correction survives
+ * both a future calendar re-sync (which never touches this column — see
+ * createActivityEventLinkIfAbsent) and any future drift in Nominatim's
+ * own index for the same text.
+ */
+export interface ActivityDestinationOverride {
+  address: string;
+  lat: number;
+  lon: number;
+}
+
+/**
+ * A shared venue directory: once any activity's destination is resolved
+ * with real confidence (auto-resolved past the confidence gate, or a
+ * parent's explicit correction), it's saved here so every future event at
+ * the same place — a recurring weekly practice, a different sibling's
+ * game, a different season — resolves instantly from this table with no
+ * geocoding call at all. See src/lib/services/activityVenues.ts.
+ *
+ * Multiple rows can legitimately share a normalizedName (two different
+ * towns each with their own "Community Arena") — lookup disambiguates by
+ * proximity to the searching household's own Home, not by uniqueness.
+ */
+export const activityVenues = pgTable('activity_venues', {
+  id: uuid('id').defaultRandom().primaryKey(),
+
+  // Lowercased, punctuation-stripped form of the venue's own name (never
+  // the full address) — see normalizeVenueName in activityVenueParsing.ts.
+  // The lookup key; not unique, see doc comment above.
+  normalizedName: varchar('normalized_name', { length: 255 }).notNull(),
+
+  // Human-facing canonical name, e.g. "Osprey Community Arena".
+  displayName: varchar('display_name', { length: 255 }).notNull(),
+
+  // Alternate raw calendar-location strings that have matched this same
+  // venue over time (e.g. "Osprey Arena", "Osprey Comm. Arena - 95 Osprey
+  // Dr") — grows as new matches land on this row; never deduplicated away,
+  // only ever appended to.
+  aliases: jsonb('aliases').$type<string[]>().default([]).notNull(),
+
+  formattedAddress: text('formatted_address'),
+
+  latitude: decimal('latitude', { precision: 9, scale: 6 }).notNull(),
+  longitude: decimal('longitude', { precision: 10, scale: 6 }).notNull(),
+
+  // Where these coordinates came from — informational/diagnostic only;
+  // every row here already passed the confidence gate at creation time,
+  // so none of these sources is trusted more than another on lookup.
+  source: varchar('source', { length: 20 }).$type<'nominatim' | 'google_places' | 'parent_confirmed'>().notNull(),
+
+  // True only for a parent_confirmed row — a human explicitly picked this
+  // exact venue once. Informational provenance, not a lookup gate.
+  verified: boolean('verified').default(false).notNull(),
+
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (table) => ({
+  normalizedNameIdx: index('activity_venues_normalized_name_idx').on(table.normalizedName),
+}));
+
+export type ActivityVenueSource = 'nominatim' | 'google_places' | 'parent_confirmed';
+
+/**
+ * A household-wide mapping from a raw, literal calendar-location string
+ * (e.g. "Wasaga" — not the parsed venue name, not a specific address) to
+ * one verified venue. Deliberately separate from activity_venues.aliases:
+ * that array is keyed by the venue's own (parsed) name and is always
+ * written automatically on a confident match; this table is written only
+ * after a parent explicitly confirms applying a correction broadly,
+ * because a bare, short, or generic original string ("Wasaga") is exactly
+ * the case that can be geographically ambiguous and must never be
+ * auto-applied to every event sharing that text without a human okaying
+ * it first. See src/lib/services/activityLocationAliases.ts.
+ *
+ * normalized_location is unique: one raw string maps to exactly one venue
+ * at a time. Remapping it to a different venue is an explicit overwrite
+ * (confirmLocationAlias's conflict check), never a second silent row.
+ */
+export const activityLocationAliases = pgTable('activity_location_aliases', {
+  id: uuid('id').defaultRandom().primaryKey(),
+
+  // Lowercased, whitespace-collapsed form of the original raw calendar
+  // location text — see normalizeLocationText in activityLocationAliases.ts.
+  normalizedLocation: varchar('normalized_location', { length: 500 }).notNull(),
+
+  venueId: uuid('venue_id').notNull().references(() => activityVenues.id, { onDelete: 'cascade' }),
+
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (table) => ({
+  normalizedLocationUnique: uniqueIndex('activity_location_aliases_normalized_location_unique').on(table.normalizedLocation),
+}));
+
 export const activityProfiles = pgTable('activity_profiles', {
   id: uuid('id').defaultRandom().primaryKey(),
 
@@ -2061,6 +2188,18 @@ export const activityEventLinks = pgTable('activity_event_links', {
   travelMinutesOverride: integer('travel_minutes_override'),
   locationOverride: text('location_override'),
 
+  // Phase 4B. NULL = depart from the household's default Home address.
+  // Saving this never touches the Home setting itself (it's a per-event
+  // override, not an edit to the default).
+  departureLocationOverride: text('departure_location_override'),
+
+  // Phase 4B (geocoding/routing accuracy). NULL = no parent-confirmed
+  // destination pin; destination resolution falls back to locationOverride
+  // -> event.location -> profile.defaultLocation, re-geocoded as free
+  // text each time. Set together with locationOverride (same address
+  // text) by the destination-correction UI — see ActivityDestinationOverride.
+  destinationOverrideCoords: jsonb('destination_override_coords').$type<ActivityDestinationOverride | null>(),
+
   // true until a human edits anything on this row; a future matcher should
   // then leave it alone on later syncs.
   autoMatched: boolean('auto_matched').default(true).notNull(),
@@ -2069,6 +2208,10 @@ export const activityEventLinks = pgTable('activity_event_links', {
   // (created manually) and carries no matching metadata.
   matchStatus: varchar('match_status', { length: 20 }).$type<'auto_confirmed' | 'needs_review' | 'confirmed' | 'rejected' | null>(),
   matchMeta: jsonb('match_meta').$type<ActivityMatchMeta | null>(),
+
+  // Phase 4B. NULL = no calculated route yet (travel time is unknown,
+  // unless travelMinutesOverride above supplies a manual value instead).
+  travelMeta: jsonb('travel_meta').$type<ActivityTravelMeta | null>(),
 
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
